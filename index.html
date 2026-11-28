@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tennest</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--card:#f1f1ee;--ac:#2a5bd7}
+@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--card:#252525;--ac:#4f7ee8}}
+body{font:16px system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:560px;margin:0 auto;padding:16px}
+.card{background:var(--card);padding:12px;border-radius:10px;margin:10px 0}
+input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #8886;margin:4px 0;width:100%;box-sizing:border-box;background:var(--bg);color:var(--fg)}
+button{background:var(--ac);color:#fff;border:0;cursor:pointer}
+table{width:100%;border-collapse:collapse}td{padding:4px;border-bottom:1px solid #8884}
+.ghost{opacity:.5;font-style:italic}.ledge{opacity:.65;background:#e8a02033}
+.bar{background:#8883;height:6px;border-radius:3px;margin:2px 0 6px}.bar i{display:block;height:6px;background:var(--ac);border-radius:3px}
+</style></head><body>
+<div id="v"></div>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+/* ---------- CONFIG ---------- */
+const SECS=30, MINVIEWS=20000; // MINVIEWS: median monthly views of top-10 entries; 0 = off
+const HP0=100, FAR=12, LEDGE=15, MAXROUNDS=20; // damage: rank r in top 10 = 10-r; ledge (11th..10+d6) = 15; anything else = 12
+const ramp=n=>n<=3?1:n<=6?1.5:2; // damage multiplier by round
+// name/value: header substring (or column index). section: heading id; table: index within that section (default 0).
+// UNVERIFIED seeds: run probe.html on each page and fix name/value/section/table before trusting them.
+const LISTS=[
+ {cat:'architecture',title:'Tallest buildings in the world',page:'List of tallest buildings',name:'name',value:'height'},
+ {cat:'film',title:'Highest-grossing films',page:'List of highest-grossing films',name:'title',value:'worldwide'},
+ {cat:'countries',title:'Most populous countries',page:'List of countries and dependencies by population',name:'location',value:'population'},
+ {cat:'nature',title:'Longest rivers',page:'List of rivers by length',name:'river',value:'length'},
+ {cat:'games',title:'Best-selling video games',page:'List of best-selling video games',name:'title',value:'sales'},
+ {cat:'business',title:'Largest companies by revenue',page:'List of largest companies by revenue',name:'name',value:'revenue'},
+ {cat:'social',title:'Most-followed Instagram accounts',page:'List of most-followed Instagram accounts',name:'owner',value:'followers'},
+ {cat:'music',title:'Most-streamed songs on Spotify',page:'List of most-streamed songs on Spotify',name:'song',value:'streams'}
+];
+
+/* ---------- helpers ---------- */
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const norm=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'');
+const show=h=>$('v').innerHTML=h;
+const API='https://en.wikipedia.org/w/api.php?format=json&formatversion=2&origin=*&';
+const wp=async q=>(await fetch(API+new URLSearchParams(q))).json();
+const myId=()=>me.host?'host':peer.id;
+let me={}, peer, hostConn, code='', names=[], phase='lobby', ti;
+let players=new Map(), conns=new Map(), round=null, used=[], bad=new Set(), n=0, started=false, over=false; // host-only state
+
+/* ---------- screens ---------- */
+function home(){show(`<h1>Tennest</h1><p>Guess something as close to #10 as you can without falling off the list. Lose all ${HP0} HP and you become a ghost.</p>
+<input id="nm" placeholder="Your name"><button onclick="host()">Host a game</button>
+<input id="cd" placeholder="Room code" maxlength="4"><button onclick="join()">Join a game</button>`)}
+function renderLobby(){show(`<h2>Room ${code}</h2><div class="card" id="pl">${names.map(esc).join('<br>')}</div>
+${me.host?'<button onclick="start()">Start game</button>':'<p>Waiting for host…</p>'}`)}
+const boardHTML=b=>`<div class="card"><b>HP</b>${b.map(p=>`<div class="${p.ghost?'ghost':''}">${p.ghost?'👻 ':''}${esc(p.name)}: ${Math.max(0,p.hp)}<div class="bar"><i style="width:${Math.max(0,p.hp)*100/HP0}%"></i></div></div>`).join('')}</div>`;
+home();
+
+/* ---------- networking (host is the authority) ---------- */
+function host(){
+ me={name:$('nm').value||'Host',host:true};
+ code=Math.random().toString(36).slice(2,6).toUpperCase();
+ peer=new Peer('tennest-'+code);
+ peer.on('open',()=>{players.set('host',{name:me.name,hp:HP0,ghost:false});sync()});
+ peer.on('connection',c=>{c.on('data',m=>onMsg(c.peer,m,c));c.on('close',()=>{players.delete(c.peer);conns.delete(c.peer);sync();chk()})});
+ peer.on('error',e=>alert('Network error: '+e.type));
+}
+function join(){
+ me={name:$('nm').value||'Player',host:false};
+ code=$('cd').value.toUpperCase().trim();
+ peer=new Peer();
+ peer.on('open',()=>{
+  hostConn=peer.connect('tennest-'+code,{reliable:true});
+  hostConn.on('open',()=>hostConn.send({t:'join',name:me.name}));
+  hostConn.on('data',onClient);
+  hostConn.on('close',()=>show('<p>Disconnected from host.</p>'));
+ });
+ peer.on('error',e=>alert('Network error: '+e.type));
+}
+const bc=m=>conns.forEach(c=>c.send(m));
+const all=m=>{bc(m);onClient(m)};
+const sync=()=>all({t:'lobby',players:[...players.values()].map(p=>p.name)});
+const board=()=>[...players.values()].map(p=>({name:p.name,hp:p.hp,ghost:p.ghost})).sort((a,b)=>b.hp-a.hp);
+const chk=()=>{if(round&&!round.done&&[...players.values()].filter(p=>!p.ghost).every(p=>p.guess!=null))reveal()}; // ghosts never hold up a round
+
+function onMsg(id,m,c){ // host receives
+ if(m.t=='join'){conns.set(id,c);players.set(id,{name:m.name,hp:started?0:HP0,ghost:started});sync()} // late joiners start as ghosts
+ if(m.t=='guess'&&round&&!round.done){const p=players.get(id);if(p&&p.guess==null){p.guess=m.text;chk()}} // duplicates are allowed for everyone
+}
+function onClient(m){ // everyone (incl. host) renders from broadcasts
+ if(m.t=='lobby'){names=m.players;if(phase=='lobby')renderLobby()}
+ if(m.t=='loading'){phase='play';show('<p>Picking a list…</p>')}
+ if(m.t=='err')show('<p>Couldn’t load a list. Check the console and your LISTS config.</p>');
+ if(m.t=='round'){
+  const gh=m.ghosts.includes(myId());
+  show(`<p>Round ${m.n} · ${esc(m.cat)} · damage ×${m.mult}</p><h2>${esc(m.title)}</h2>
+  ${gh?'<p class="ghost">👻 You’re a ghost: guess for fun, no damage.</p>':''}
+  <p>Name something at <b>#10, or just inside the top 10</b>. One guess.</p>
+  <div class="card">Damage: #10 = 0 · #9 = 1 … #1 = 9<br>Ledge (11th–${10+m.roll}th, rolled ${m.roll}) = ${LEDGE}<br>Anywhere else = ${FAR}</div>
+  <input id="g" list="sg" autocomplete="off" oninput="sug(this.value)"><datalist id="sg"></datalist>
+  <button onclick="send()">Lock in</button><p id="tm"></p>`);
+  clearInterval(ti);ti=setInterval(()=>{const e=$('tm');if(e)e.textContent=Math.max(0,Math.round((m.end-Date.now())/1000))+'s'},500);
+ }
+ if(m.t=='reveal'){clearInterval(ti);
+  show(`<table>${m.top.slice(0,10+m.roll).map((x,i)=>`<tr class="${i>9?'ledge':''}"><td>${i+1}</td><td>${esc(x.name)}</td><td>${esc(x.value)}</td></tr>`).join('')}</table>
+  <div class="card">${m.out.map(o=>`<div class="${o.ghost?'ghost':''}">${o.ghost?'👻 ':''}${esc(o.name)}: ${esc(o.g)} → ${o.rank&&o.rank<=10?'#'+o.rank:o.base==LEDGE?'ledge (#'+o.rank+')':'miss'} ${o.ghost?'(ghost)':'−'+o.dmg+' HP'}</div>`).join('')}</div>
+  ${boardHTML(m.board)}${me.host?`<button onclick="next()">${m.last?'Final results':'Next round'}</button>`:''}`);
+ }
+ if(m.t=='end'){const w=m.board[0];show(`<h2>🏆 ${esc(w.name)} wins</h2>${boardHTML(m.board)}${me.host?'<button onclick="start()">Play again</button>':''}`)}
+}
+
+/* ---------- player actions ---------- */
+let st;
+function sug(q){clearTimeout(st);st=setTimeout(async()=>{ // autocomplete from Wikipedia search, NOT from the answer list
+ if(q.length<2)return;const d=await wp({action:'opensearch',search:q,limit:6,namespace:0});
+ $('sg').innerHTML=d[1].map(t=>`<option value="${esc(t)}">`).join('')},250)}
+function send(){
+ const t=$('g').value.trim();if(!t)return;
+ me.host?onMsg('host',{t:'guess',text:t}):hostConn.send({t:'guess',text:t});
+ show(`<p>Locked in: ${esc(t)}. Waiting for others…</p>`);
+}
+
+/* ---------- host: game loop ---------- */
+function start(){players.forEach(p=>{p.hp=HP0;p.ghost=false});started=true;over=false;used=[];n=0;next()}
+function pick(){
+ const cats=[...new Set(LISTS.map(l=>l.cat))];
+ let open=cats.filter(c=>!used.includes(c));if(!open.length){used=[];open=cats}
+ const pool=LISTS.filter(l=>open.includes(l.cat)&&!bad.has(l.page));
+ if(!pool.length){bad.clear();return LISTS[0]}
+ return pool[Math.random()*pool.length|0];
+}
+async function next(){
+ if(over)return all({t:'end',board:board()});
+ n++;players.forEach(p=>p.guess=null);all({t:'loading'});
+ let L,top;
+ for(let i=0;i<8&&!top;i++){
+  L=pick();
+  try{const t=await load(L); // need 16+ rows: the ledge can reach 16th
+   if(t.length<16||(MINVIEWS&&await lowViews(t)))bad.add(L.page);else top=t.slice(0,20);
+  }catch(e){console.warn(L.page,e);bad.add(L.page)}
+ }
+ if(!top)return all({t:'err'});
+ used.push(L.cat);
+ const roll=1+Math.random()*6|0; // announced BEFORE guesses
+ round={L,top,roll,done:false};
+ all({t:'round',n,roll,mult:ramp(n),title:L.title,cat:L.cat,end:Date.now()+SECS*1000,
+  ghosts:[...players].filter(([,p])=>p.ghost).map(([id])=>id)});
+ round.timer=setTimeout(reveal,SECS*1000);
+}
+
+/* ---------- host: Wikipedia list loading ---------- */
+async function load(L){
+ const d=await wp({action:'parse',page:L.page,prop:'text',redirects:1});
+ const doc=new DOMParser().parseFromString(d.parse.text,'text/html');
+ let tabs=[...doc.querySelectorAll('table.wikitable')];
+ if(L.section){const h=doc.getElementById(L.section);if(!h)throw'section not found';tabs=tabs.filter(t=>h.compareDocumentPosition(t)&4)}
+ const t=tabs[L.table||0];if(!t)throw'table not found';
+ const rows=[...t.rows],hi=rows.findIndex(r=>r.querySelector('th')&&!r.querySelector('td'));
+ const hs=[...rows[hi].cells].map(c=>c.textContent.trim().toLowerCase());
+ const col=k=>typeof k=='number'?k:hs.findIndex(h=>h.includes(k.toLowerCase()));
+ const ni=col(L.name),vi=col(L.value);if(ni<0||vi<0)throw'columns not found: '+hs.join(' | ');
+ const clean=s=>s.replace(/\[[^\]]*\]/g,'').replace(/\s+/g,' ').trim();
+ return rows.slice(hi+1).map(r=>{
+  const a=r.cells[ni],b=r.cells[vi];if(!a||!b)return null; // rowspan/colspan rows get skipped
+  const k=a.querySelector('a[href^="/wiki/"]:not([href*=":"])');
+  return{name:clean(a.textContent),value:clean(b.textContent),
+   title:k?decodeURIComponent(k.getAttribute('href').slice(6)).split('#')[0].replace(/_/g,' '):null};
+ }).filter(x=>x&&x.name);
+}
+async function lowViews(t){ // median last-month pageviews across top 10
+ const f=x=>x.getUTCFullYear()+String(x.getUTCMonth()+1).padStart(2,'0')+'0100',d=new Date();
+ const a=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()-1,1)),b=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1));
+ const v=await Promise.all(t.slice(0,10).filter(x=>x.title).map(x=>
+  fetch(`https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/${encodeURIComponent(x.title.replace(/ /g,'_'))}/monthly/${f(a)}/${f(b)}`)
+  .then(r=>r.json()).then(j=>j.items?.[0]?.views||0).catch(()=>0)));
+ v.sort((x,y)=>x-y);return (v[v.length>>1]||0)<MINVIEWS;
+}
+
+/* ---------- host: matching + damage ---------- */
+async function canon(titles){ // resolve redirects so "NYC" == "New York City"
+ const d=await wp({action:'query',titles:titles.join('|'),redirects:1}),q=d.query||{},m={};
+ (q.normalized||[]).forEach(x=>m[x.from]=x.to);(q.redirects||[]).forEach(x=>m[x.from]=x.to);
+ return titles.map(t=>{let s=t;for(let i=0;i<3;i++)if(m[s])s=m[s];return norm(s)});
+}
+async function reveal(){
+ if(!round||round.done)return;round.done=true;clearTimeout(round.timer);
+ const {top,roll}=round,names=top.map(x=>x.title||x.name),keys=await canon(names),mult=ramp(n),out=[];
+ for(const [id,p] of players){
+  let rank=0;
+  if(p.guess){const gk=(await canon([p.guess]))[0];
+   rank=keys.findIndex((k,i)=>k==gk||norm(names[i])==norm(p.guess))+1}
+  const base=rank&&rank<=10?10-rank:rank&&rank<=10+roll?LEDGE:FAR; // no answer = far miss
+  const dmg=p.ghost?0:Math.round(base*mult);
+  p.hp-=dmg;
+  out.push({id,name:p.name,g:p.guess||'—',rank,base,dmg,ghost:p.ghost});
+ }
+ players.forEach(p=>{if(p.hp<=0)p.ghost=true}); // newly dead players are ghosts from next round
+ const alive=[...players.values()].filter(p=>!p.ghost).length;
+ over=alive<=(players.size>1?1:0)||n>=MAXROUNDS; // last one standing (or solo player dead); highest HP wins ties
+ console.table(out.map(o=>({round:n,roll,mult,...o}))); // calibration log
+ all({t:'reveal',top,roll,mult,out,board:board(),last:over});
+}
+</script></body></html>
