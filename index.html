@@ -20,12 +20,20 @@ table{width:100%;border-collapse:collapse}td{padding:4px;border-bottom:1px solid
 const SECS=30, MINVIEWS=20000; // MINVIEWS: median monthly views of top-10 entries; 0 = off
 const HP0=100, FAR=12, LEDGE=15, MAXROUNDS=20; // damage: rank r in top 10 = 10-r; ledge (11th..10+d6) = 15; anything else = 12
 const ramp=n=>n<=3?1:n<=6?1.5:2; // damage multiplier by round
-// name/value: header substring (or column index). section: heading id; table: index within that section (default 0).
-// UNVERIFIED seeds: run probe.html on each page and fix name/value/section/table before trusting them.
+// Keys (build these lines with probe.html):
+//  page, section (heading id), table (index within that section; default 0)
+//  name/value: header text (exact match first, then substring) or a column number
+//  skip: array of row numbers (as shown by probe) and/or names to drop, e.g. [0,'World']
+//  pre/post: unit text added to the value (currency goes in pre, e.g. '$'; post usually starts with a space, e.g. ' m')
+//  num: true = keep only the first number of the value cell (drops "(2,717 ft)" and the like) before pre/post are added
+//  ctx: caveat shown to players under the title (e.g. 'Europe only')
+// UNVERIFIED seeds: run probe.html on each page and replace these lines with its output.
 const LISTS=[
+ {cat:'sports',title:'Stadiums by capacity — Capacity of 80,000–89,999',page:'List of stadiums by capacity',section:'Capacity_of_80,000–89,999',name:'stadium',value:'capacity',post:' seats',ctx:'List › Capacity of 80,000–89,999'},
+ {cat:'architecture',title:'Tallest buildings — Tallest buildings in the world',page:'List of tallest buildings',section:'Tallest_buildings_in_the_world',table:1,name:1,value:3,post:' ft',ctx:'Tallest buildings in the world'},
  {cat:'architecture',title:'Tallest buildings in the world',page:'List of tallest buildings',name:'name',value:'height'},
  {cat:'film',title:'Highest-grossing films',page:'List of highest-grossing films',name:'title',value:'worldwide'},
- {cat:'countries',title:'Most populous countries',page:'List of countries and dependencies by population',name:'location',value:'population'},
+ {cat:'countries',title:'Most populous countries',page:'List of countries and dependencies by population',name:'location',value:'population',skip:['World']},
  {cat:'nature',title:'Longest rivers',page:'List of rivers by length',name:'river',value:'length'},
  {cat:'games',title:'Best-selling video games',page:'List of best-selling video games',name:'title',value:'sales'},
  {cat:'business',title:'Largest companies by revenue',page:'List of largest companies by revenue',name:'name',value:'revenue'},
@@ -90,7 +98,7 @@ function onClient(m){ // everyone (incl. host) renders from broadcasts
  if(m.t=='err')show('<p>Couldn’t load a list. Check the console and your LISTS config.</p>');
  if(m.t=='round'){
   const gh=m.ghosts.includes(myId());
-  show(`<p>Round ${m.n} · ${esc(m.cat)} · damage ×${m.mult}</p><h2>${esc(m.title)}</h2>
+  show(`<p>Round ${m.n} · ${esc(m.cat)} · damage ×${m.mult}</p><h2>${esc(m.title)}</h2>${m.ctx?`<div class="card">ℹ️ ${esc(m.ctx)}</div>`:''}
   ${gh?'<p class="ghost">👻 You’re a ghost: guess for fun, no damage.</p>':''}
   <p>Name something at <b>#10, or just inside the top 10</b>. One guess.</p>
   <div class="card">Damage: #10 = 0 · #9 = 1 … #1 = 9<br>Ledge (11th–${10+m.roll}th, rolled ${m.roll}) = ${LEDGE}<br>Anywhere else = ${FAR}</div>
@@ -140,29 +148,41 @@ async function next(){
  used.push(L.cat);
  const roll=1+Math.random()*6|0; // announced BEFORE guesses
  round={L,top,roll,done:false};
- all({t:'round',n,roll,mult:ramp(n),title:L.title,cat:L.cat,end:Date.now()+SECS*1000,
+ all({t:'round',n,roll,mult:ramp(n),title:L.title,ctx:L.ctx||'',cat:L.cat,end:Date.now()+SECS*1000,
   ghosts:[...players].filter(([,p])=>p.ghost).map(([id])=>id)});
  round.timer=setTimeout(reveal,SECS*1000);
 }
 
 /* ---------- host: Wikipedia list loading ---------- */
+const REF=/\[[^\]]*\]/g,NUMRE=/\d[\d,]*(?:\.\d+)?/;
+const txt=c=>{const k=c.cloneNode(true);k.querySelectorAll('sup.reference,.sortkey,.mw-editsection,style,script,[style*="display:none"],[style*="display: none"]').forEach(x=>x.remove());return k.textContent.replace(REF,'').replace(/\s+/g,' ').trim()};
+const colOf=(hs,k)=>{if(typeof k=='number')return k;k=k.toLowerCase();const j=hs.indexOf(k);return j>=0?j:hs.findIndex(h=>h.includes(k))};
+function tparse(t){ // KEEP IN SYNC with probe.html
+ const rows=[...t.rows],fi=rows.findIndex(r=>r.querySelector('td'));if(fi<0)return null;
+ const all=rows.slice(fi).map((r,i)=>({r,i})).filter(x=>x.r.querySelector('td')); // i = row number used by "skip"
+ const cnt={};all.forEach(x=>cnt[x.r.cells.length]=(cnt[x.r.cells.length]||0)+1);
+ const mode=+Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a])[0];
+ const hrows=rows.slice(0,fi).filter(r=>r.querySelector('th')),hr=[...hrows].reverse().find(r=>r.cells.length==mode)||hrows[hrows.length-1];
+ return{body:all.filter(x=>x.r.cells.length==mode),mode,hdr:hr?[...hr.cells].map(txt):[]}; // irregular (rowspan/colspan) rows are dropped
+}
+const fmt=(L,v)=>{if(L.num){const m=v.match(NUMRE);if(m)v=m[0]}
+ if(L.pre&&!v.startsWith(L.pre))v=L.pre+v;if(L.post&&!v.toLowerCase().endsWith(L.post.trim().toLowerCase()))v+=L.post;return v};
 async function load(L){
  const d=await wp({action:'parse',page:L.page,prop:'text',redirects:1});
  const doc=new DOMParser().parseFromString(d.parse.text,'text/html');
  let tabs=[...doc.querySelectorAll('table.wikitable')];
  if(L.section){const h=doc.getElementById(L.section);if(!h)throw'section not found';tabs=tabs.filter(t=>h.compareDocumentPosition(t)&4)}
  const t=tabs[L.table||0];if(!t)throw'table not found';
- const rows=[...t.rows],hi=rows.findIndex(r=>r.querySelector('th')&&!r.querySelector('td'));
- const hs=[...rows[hi].cells].map(c=>c.textContent.trim().toLowerCase());
- const col=k=>typeof k=='number'?k:hs.findIndex(h=>h.includes(k.toLowerCase()));
- const ni=col(L.name),vi=col(L.value);if(ni<0||vi<0)throw'columns not found: '+hs.join(' | ');
- const clean=s=>s.replace(/\[[^\]]*\]/g,'').replace(/\s+/g,' ').trim();
- return rows.slice(hi+1).map(r=>{
-  const a=r.cells[ni],b=r.cells[vi];if(!a||!b)return null; // rowspan/colspan rows get skipped
+ const P=tparse(t);if(!P)throw'no data rows';
+ const hs=P.hdr.map(h=>h.toLowerCase()),ni=colOf(hs,L.name),vi=colOf(hs,L.value);
+ if(ni<0||vi<0)throw'columns not found: '+hs.join(' | ');
+ const sk=L.skip||[],skI=new Set(sk.filter(x=>typeof x=='number')),skN=new Set(sk.filter(x=>typeof x=='string').map(norm));
+ return P.body.filter(x=>!skI.has(x.i)).map(x=>{
+  const a=x.r.cells[ni],b=x.r.cells[vi];if(!a||!b)return null;
   const k=a.querySelector('a[href^="/wiki/"]:not([href*=":"])');
-  return{name:clean(a.textContent),value:clean(b.textContent),
+  return{name:txt(a).replace(/[†‡*#]+$/,'').trim(),value:fmt(L,txt(b)),
    title:k?decodeURIComponent(k.getAttribute('href').slice(6)).split('#')[0].replace(/_/g,' '):null};
- }).filter(x=>x&&x.name);
+ }).filter(x=>x&&x.name&&!skN.has(norm(x.name)));
 }
 async function lowViews(t){ // median last-month pageviews across top 10
  const f=x=>x.getUTCFullYear()+String(x.getUTCMonth()+1).padStart(2,'0')+'0100',d=new Date();
